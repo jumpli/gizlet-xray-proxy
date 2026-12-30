@@ -57,6 +57,7 @@ func parseSubscription(body string) ([]Node, int, error) {
 			skipped++
 			continue
 		}
+		n.Name = cleanNodeName(n.Name)
 		server, port := nodeHostPort(n.Outbound)
 		if isPlaceholderHost(server, port) {
 			if placeholderMsg == "" {
@@ -336,7 +337,7 @@ func parseClashProxy(m map[string]any) (Node, error) {
 	if len(stream) > 0 {
 		outbound["streamSettings"] = cleanStream(stream)
 	}
-	return Node{Name: name, Outbound: outbound}, nil
+	return Node{Name: cleanNodeName(name), Outbound: outbound}, nil
 }
 
 func clashNetwork(n string) string {

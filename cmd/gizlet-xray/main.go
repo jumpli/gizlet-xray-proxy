@@ -91,6 +91,9 @@ func loadState() {
 			}
 		}
 	}
+	for i := range state.Nodes {
+		state.Nodes[i].Name = cleanNodeName(state.Nodes[i].Name)
+	}
 	if state.Selected < 0 || state.Selected >= len(state.Nodes) {
 		state.Selected = 0
 	}
