@@ -46,6 +46,7 @@ func parseSubscription(body string) ([]Node, int, error) {
 
 	var nodes []Node
 	skipped := 0
+	placeholderMsg := ""
 	for _, line := range strings.Split(body, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
@@ -56,12 +57,35 @@ func parseSubscription(body string) ([]Node, int, error) {
 			skipped++
 			continue
 		}
+		server, port := nodeHostPort(n.Outbound)
+		if isPlaceholderHost(server, port) {
+			if placeholderMsg == "" {
+				placeholderMsg = n.Name
+			}
+			skipped++
+			continue
+		}
 		nodes = append(nodes, n)
 	}
 	if len(nodes) == 0 {
+		if placeholderMsg != "" {
+			return nil, skipped, fmt.Errorf("no supported proxy nodes found: %s", placeholderMsg)
+		}
 		return nil, skipped, fmt.Errorf("no supported proxy nodes found")
 	}
 	return nodes, skipped, nil
+}
+
+// Panels sometimes return a single "unsupported client" or "subscription
+// expired" notice disguised as a vmess node at 192.0.2.1:1 (RFC 5737 test
+// address). Such entries are never real proxies and must not be imported.
+func isPlaceholderHost(server string, port int) bool {
+	return port == 1 && strings.HasPrefix(server, "192.0.2.")
+}
+
+func nodeHostPort(outbound map[string]any) (string, int) {
+	settings := mapObj(outbound, "settings")
+	return mapStr(settings, "address"), mapInt(settings, "port", 0)
 }
 
 func looksLikeClashYAML(body string) bool {
@@ -122,7 +146,10 @@ func fetchSubscription(rawURL string) ([]Node, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	req.Header.Set("User-Agent", "GizletXRay/0.1.0 (like Clash/1.19)")
+	// Panel /rss/ subscriptions identify the client by User-Agent and bind one
+	// subscription to one client. Clash.Meta is a supported client and returns
+	// the full Clash/Mihomo YAML, which this service parses natively.
+	req.Header.Set("User-Agent", "Clash.Meta/1.19.0")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, err
@@ -216,6 +243,10 @@ func parseClashYAML(body string) ([]Node, int) {
 	for _, item := range list {
 		m, ok := item.(map[string]any)
 		if !ok {
+			skipped++
+			continue
+		}
+		if isPlaceholderHost(mapStr(m, "server"), mapInt(m, "port", 0)) {
 			skipped++
 			continue
 		}
@@ -322,6 +353,8 @@ func clashNetwork(n string) string {
 		return "quic"
 	case "kcp":
 		return "kcp"
+	case "xhttp":
+		return "xhttp"
 	default:
 		return "tcp"
 	}
@@ -354,6 +387,25 @@ func applyClashTransport(stream, m map[string]any) {
 			"path": mapStr(opts, "path"),
 			"host": stringsToAny(opts, "host"),
 		}
+	case "xhttp":
+		opts := mapObj(m, "xhttp-opts")
+		if opts == nil {
+			opts = mapObj(m, "xhttp_opts")
+		}
+		if opts == nil {
+			opts = map[string]any{}
+		}
+		xh := map[string]any{
+			"path": mapStr(opts, "path"),
+			"mode": mapStr(opts, "mode"),
+		}
+		if h := firstHost(opts["host"]); h != "" {
+			xh["host"] = h
+		}
+		if hdr := headerMap(opts["headers"]); len(hdr) > 0 {
+			xh["headers"] = hdr
+		}
+		stream["xhttpSettings"] = xh
 	}
 	if reality := mapObj(m, "reality-opts"); reality != nil {
 		stream["realitySettings"] = map[string]any{
@@ -364,6 +416,34 @@ func applyClashTransport(stream, m map[string]any) {
 		}
 		stream["security"] = "reality"
 	}
+}
+
+func firstHost(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(strings.Split(x, ",")[0])
+	case []any:
+		if len(x) > 0 {
+			return fmt.Sprint(x[0])
+		}
+	case []string:
+		if len(x) > 0 {
+			return x[0]
+		}
+	}
+	return ""
+}
+
+func headerMap(v any) map[string]any {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, val := range m {
+		out[k] = fmt.Sprint(val)
+	}
+	return out
 }
 
 func stringsToAny(m map[string]any, key string) any {
@@ -596,6 +676,12 @@ func applyQueryStream(q url.Values) map[string]any {
 		stream["httpSettings"] = map[string]any{"path": q.Get("path"), "host": []string{q.Get("host")}}
 	case "quic":
 		stream["quicSettings"] = map[string]any{"security": q.Get("quicSecurity"), "key": q.Get("key"), "header": map[string]any{"type": q.Get("mode")}}
+	case "xhttp":
+		xh := map[string]any{"path": q.Get("path"), "mode": q.Get("mode")}
+		if h := firstHost(q.Get("host")); h != "" {
+			xh["host"] = h
+		}
+		stream["xhttpSettings"] = xh
 	}
 	return stream
 }

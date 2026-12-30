@@ -103,6 +103,78 @@ proxies:
 	}
 }
 
+func TestParseClashXHTTPAndPlaceholder(t *testing.T) {
+	doc := `mixed-port: 7890
+proxies:
+  - name: "信息占位"
+    type: vmess
+    server: 192.0.2.1
+    port: 1
+    uuid: 11111111-2222-3333-4444-555555555555
+  - name: "Clash-VLESS-XHTTP"
+    type: vless
+    server: xhttp.example.net
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: cdn.example.net
+    client-fingerprint: firefox
+    alpn: [h2, http/1.1]
+    network: xhttp
+    xhttp-opts:
+      mode: auto
+      path: 5ee710afd0517db72e002ce1e9f64df9
+      host: cdn.example.net
+  - name: "Clash-VLESS-Vision"
+    type: vless
+    server: vision.example.net
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: vision.example.net
+    flow: xtls-rprx-vision
+    network: tcp
+`
+	nodes, skipped, err := parseSubscription(doc)
+	if err != nil {
+		t.Fatalf("parseSubscription: %v", err)
+	}
+	if len(nodes) != 2 || skipped != 1 {
+		t.Fatalf("got %d nodes, %d skipped; want 2/1", len(nodes), skipped)
+	}
+	cfg, err := buildXrayConfig(nodes[0], "tproxy", defaultMixedPort, defaultTProxyPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(cfg, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	ob := parsed["outbounds"].([]any)[0].(map[string]any)
+	stream := ob["streamSettings"].(map[string]any)
+	if stream["network"] != "xhttp" || stream["security"] != "tls" {
+		t.Fatalf("unexpected stream settings: %v", stream)
+	}
+	xh := stream["xhttpSettings"].(map[string]any)
+	if xh["mode"] != "auto" || xh["path"] != "5ee710afd0517db72e002ce1e9f64df9" || xh["host"] != "cdn.example.net" {
+		t.Fatalf("unexpected xhttpSettings: %v", xh)
+	}
+	vision := nodes[1].Outbound["settings"].(map[string]any)
+	if vision["flow"] != "xtls-rprx-vision" {
+		t.Fatalf("missing xtls-rprx-vision flow: %v", vision)
+	}
+}
+
+func TestPanelNoticePlaceholderRejected(t *testing.T) {
+	notice := `{"v":"2","ps":"不支持的客户端，请按面板教程使用受支持的客户端","add":"192.0.2.1","port":"1","id":"11111111-2222-3333-4444-555555555555","aid":"0","scy":"auto","net":"tcp"}`
+	payload := base64.StdEncoding.EncodeToString([]byte(
+		"vmess://" + base64.StdEncoding.EncodeToString([]byte(notice))))
+	_, _, err := parseSubscription(payload)
+	if err == nil || !strings.Contains(err.Error(), "不支持的客户端") {
+		t.Fatalf("expected panel notice in error, got %v", err)
+	}
+}
+
 func TestPlanBuildXrayConfig(t *testing.T) {
 	node := Node{Name: "plain", Outbound: map[string]any{
 		"protocol": "freedom", "settings": map[string]any{},
@@ -135,6 +207,7 @@ func TestGeneratedConfigsAcceptedByXray(t *testing.T) {
 	pub := base64.RawURLEncoding.EncodeToString(bytesRepeat(32))
 	links := strings.Join([]string{
 		"vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&security=reality&type=tcp&flow=xtls-rprx-vision&pbk=" + pub + "&sid=012345&sni=example.com&fp=chrome#VLESS-Reality",
+		"vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&security=tls&type=xhttp&path=5ee710afd0517db72e002ce1e9f64df9&mode=auto&host=cdn.example.com&fp=firefox&alpn=h2,http/1.1#VLESS-XHTTP",
 		"trojan://secret@example.com:443?security=tls&sni=example.com&type=grpc&serviceName=grpc#Trojan-GRPC",
 		"ss://" + base64.RawURLEncoding.EncodeToString([]byte("aes-256-gcm:pass")) + "@example.com:8388#SS-Node",
 	}, "\n")
