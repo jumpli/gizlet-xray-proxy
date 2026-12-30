@@ -18,6 +18,7 @@ import (
 type State struct {
 	SubscriptionURL string `json:"subscription_url"`
 	Nodes           []Node `json:"nodes"`
+	Latencies       []int  `json:"latencies,omitempty"`
 	Selected        int    `json:"selected"`
 	Global          bool   `json:"global"`
 	Skipped         int    `json:"skipped"`
@@ -238,6 +239,7 @@ func refreshSubscription(link string) error {
 		return err
 	}
 	state.Nodes = nodes
+	state.Latencies = nil
 	state.Skipped = skipped
 	state.Selected = 0
 	state.UpdatedAt = time.Now().Unix()
@@ -258,7 +260,12 @@ func handleRequest(req Request) any {
 		for i, n := range state.Nodes {
 			names[i] = n.Name
 		}
-		return map[string]any{"nodes": names, "selected": state.Selected}
+		latencies := append([]int(nil), state.Latencies...)
+		return map[string]any{"nodes": names, "latencies": latencies, "selected": state.Selected}
+	case "test_latency":
+		return startLatencyTest()
+	case "test_status":
+		return latencyStatus()
 	case "refresh":
 		mu.Lock()
 		link := state.SubscriptionURL

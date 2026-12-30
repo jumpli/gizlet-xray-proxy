@@ -29,6 +29,9 @@ type lanSession struct {
 	Server   *http.Server
 	Expires  time.Time
 	Received bool
+	Done     bool
+	Success  bool
+	Message  string
 	Error    string
 	NodeCnt  int
 }
@@ -138,7 +141,7 @@ func startLANSession() (map[string]any, error) {
 	defer lanMu.Unlock()
 
 	if lan != nil {
-		if time.Now().Before(lan.Expires) {
+		if !lan.Done && time.Now().Before(lan.Expires) {
 			return map[string]any{
 				"ok": true, "url": lan.URL, "qr_path": lan.QRPath,
 				"port": lan.Port, "expires_in": int(time.Until(lan.Expires).Seconds()),
@@ -224,39 +227,65 @@ func lanHandler(s *lanSession) http.Handler {
 			link := strings.TrimSpace(r.FormValue("url"))
 			err := refreshSubscription(link)
 			nodeCnt := 0
+			msg := ""
 			lanMu.Lock()
-			if err != nil {
-				s.Error = err.Error()
-			} else {
-				s.Received = true
+			if err == nil {
 				mu.Lock()
 				s.NodeCnt = len(state.Nodes)
 				nodeCnt = s.NodeCnt
 				mu.Unlock()
+				s.Received = true
+				s.Done = true
+				s.Success = true
+				msg = fmt.Sprintf("已导入 %d 个节点", nodeCnt)
+				s.Message = msg
+			} else {
+				s.Error = err.Error()
+				// Keep the session alive on failure so the phone can retry.
 			}
 			lanMu.Unlock()
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			if err != nil {
 				_, _ = w.Write([]byte(lanResultHTML(false, err.Error())))
 			} else {
-				_, _ = w.Write([]byte(lanResultHTML(true, fmt.Sprintf("已导入 %d 个节点", nodeCnt))))
+				_, _ = w.Write([]byte(lanResultHTML(true, msg)))
 			}
-			// One-shot session: close as soon as a submission arrives.
-			go stopLANSession()
+			// One-shot session: shut down the listener and remove the QR image,
+			// but keep the completion state for qr_status so the UI can report
+			// success instead of mistaking it for an expired QR code.
+			if err == nil {
+				go func() {
+					lanMu.Lock()
+					if lan == s {
+						shutdownLANLocked(s)
+					}
+					lanMu.Unlock()
+				}()
+			}
 		default:
 			http.NotFound(w, r)
 		}
 	})
 }
 
+func shutdownLANLocked(s *lanSession) {
+	if s == nil {
+		return
+	}
+	if s.Server != nil {
+		_ = s.Server.Close()
+	}
+	if s.Listener != nil {
+		_ = s.Listener.Close()
+	}
+	_ = os.Remove(s.QRPath)
+}
+
 func closeLANLocked() {
 	if lan == nil {
 		return
 	}
-	if lan.Server != nil {
-		_ = lan.Server.Close()
-	}
-	_ = os.Remove(lan.QRPath)
+	shutdownLANLocked(lan)
 	lan = nil
 }
 
@@ -272,13 +301,21 @@ func lanStatus() map[string]any {
 	if lan == nil {
 		return map[string]any{"active": false}
 	}
+	if lan.Done {
+		return map[string]any{
+			"active": false, "done": true, "success": lan.Success,
+			"message": lan.Message, "node_count": lan.NodeCnt,
+			"received": lan.Received, "error": lan.Error,
+		}
+	}
 	left := int(time.Until(lan.Expires).Seconds())
 	if left <= 0 {
 		closeLANLocked()
-		return map[string]any{"active": false}
+		return map[string]any{"active": false, "expired": true}
 	}
 	return map[string]any{
-		"active": true, "url": lan.URL, "qr_path": lan.QRPath,
+		"active": true, "done": false, "expired": false,
+		"url": lan.URL, "qr_path": lan.QRPath,
 		"port": lan.Port, "expires_in": left,
 		"received": lan.Received, "error": lan.Error, "node_count": lan.NodeCnt,
 	}

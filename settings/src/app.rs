@@ -20,6 +20,7 @@ enum Msg {
     QrStart,
     QrStop,
     Refresh,
+    TestLatency,
     OpenNodes,
     SelectNode(usize),
     ToggleGlobal,
@@ -30,6 +31,7 @@ enum Msg {
 struct Settings {
     status: Option<Value>,
     nodes: Vec<String>,
+    latencies: Vec<i64>,
     selected: usize,
     route: Route,
     keyboard: Option<Keyboard>,
@@ -37,6 +39,10 @@ struct Settings {
     toast: Option<(String, f64)>,
     last_poll: f64,
     last_qr_poll: f64,
+    last_test_poll: f64,
+    testing: bool,
+    test_done: usize,
+    test_total: usize,
     qr_path: Option<String>,
     qr_url: String,
 }
@@ -66,6 +72,7 @@ impl Settings {
         Self {
             status: None,
             nodes: Vec::new(),
+            latencies: Vec::new(),
             selected: 0,
             route: Route::Home,
             keyboard: None,
@@ -73,6 +80,10 @@ impl Settings {
             toast: None,
             last_poll: -100.0,
             last_qr_poll: -100.0,
+            last_test_poll: -100.0,
+            testing: false,
+            test_done: 0,
+            test_total: 0,
             qr_path: None,
             qr_url: String::new(),
         }
@@ -116,6 +127,10 @@ impl Settings {
             "Cancel",
             "Subscription imported",
             "QR session expired",
+            "Test latency & sort",
+            "Testing latency...",
+            "Latency test done",
+            "Timeout",
             "XRay 全局代理",
             "订阅链接",
             "刷新订阅",
@@ -140,6 +155,10 @@ impl Settings {
             "取消",
             "订阅已导入",
             "二维码已过期",
+            "测试延迟并排序",
+            "正在测试延迟...",
+            "延迟测试完成，已按延迟排序",
+            "超时",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -181,6 +200,22 @@ impl Settings {
                 .chevron()
                 .on_press(Msg::OpenNodes),
         );
+        let test_row = list_row(if self.testing {
+            format!(
+                "{} {}/{}",
+                tr("Testing latency...", "正在测试延迟..."),
+                self.test_done,
+                self.test_total
+            )
+        } else {
+            tr("Test latency & sort", "测试延迟并排序").to_string()
+        })
+        .on_press(Msg::TestLatency);
+        rows.push(if self.testing {
+            test_row.trailing(Trailing::Spinner)
+        } else {
+            test_row
+        });
         rows.push(
             list_row(tr("Global transparent proxy", "全局透明代理"))
                 .with_switch(global)
@@ -280,12 +315,34 @@ impl Settings {
             rows.push(list_row(tr("Subscribe first", "请先导入订阅链接")));
         }
         for (i, name) in self.nodes.iter().enumerate() {
+            let ms = self.latencies.get(i).copied().unwrap_or(-1);
+            let label = if ms >= 0 {
+                format!("{}. {}  {} ms", i + 1, name, ms)
+            } else {
+                format!("{}. {}  {}", i + 1, name, tr("Timeout", "超时"))
+            };
             rows.push(
-                list_row(format!("{}. {}", i + 1, name))
+                list_row(label)
                     .checked(i == self.selected)
                     .on_press(Msg::SelectNode(i)),
             );
         }
+        let test_row = list_row(if self.testing {
+            format!(
+                "{} {}/{}",
+                tr("Testing latency...", "正在测试延迟..."),
+                self.test_done,
+                self.test_total
+            )
+        } else {
+            tr("Test latency & sort", "测试延迟并排序").to_string()
+        })
+        .on_press(Msg::TestLatency);
+        rows.push(if self.testing {
+            test_row.trailing(Trailing::Spinner)
+        } else {
+            test_row
+        });
         let body = column([
             column(rows).gap(5.0).pad(6.0).fill().scroll(),
             text(tr("B  Back", "B  返回"))
@@ -367,6 +424,15 @@ impl App for Settings {
             Msg::Refresh => {
                 self.send(json!({"cmd": "refresh"}));
             }
+            Msg::TestLatency => {
+                if self.work.is_some() {
+                    return;
+                }
+                self.testing = true;
+                self.test_done = 0;
+                self.last_test_poll = cx.now;
+                self.send(json!({"cmd": "test_latency"}));
+            }
             Msg::OpenNodes => {
                 self.route = Route::Nodes;
                 self.send(json!({"cmd": "nodes"}));
@@ -401,13 +467,23 @@ impl App for Settings {
                             return;
                         }
                         if v.get("active").is_some() {
-                            if bool_field(&v, "received") {
+                            if bool_field(&v, "done") {
+                                let msg = str_field(&v, "message");
+                                let text = if bool_field(&v, "success") {
+                                    if msg.is_empty() {
+                                        tr("Subscription imported", "订阅已导入").to_string()
+                                    } else {
+                                        format!("{}: {}", tr("Subscription imported", "订阅已导入"), msg)
+                                    }
+                                } else {
+                                    format!("{}: {}", tr("Failed", "失败"), str_field(&v, "error"))
+                                };
                                 self.qr_path = None;
                                 self.qr_url.clear();
                                 self.route = Route::Home;
-                                self.toast = Some((tr("Subscription imported", "订阅已导入").into(), cx.now));
+                                self.toast = Some((text, cx.now));
                                 self.send(json!({"cmd": "status"}));
-                            } else if !bool_field(&v, "active") && self.route == Route::Qr {
+                            } else if bool_field(&v, "expired") && self.route == Route::Qr {
                                 self.qr_path = None;
                                 self.qr_url.clear();
                                 self.route = Route::Subscribe;
@@ -415,8 +491,41 @@ impl App for Settings {
                             }
                             return;
                         }
+                        if v.get("started").is_some() {
+                            if !bool_field(&v, "ok") {
+                                self.testing = false;
+                                self.toast = Some((
+                                    format!("{}: {}", tr("Failed", "失败"), str_field(&v, "error")),
+                                    cx.now,
+                                ));
+                            } else {
+                                self.test_total = usize_field(&v, "total");
+                            }
+                            return;
+                        }
+                        if v.get("running").is_some() && v.get("total").is_some() {
+                            let running = bool_field(&v, "running");
+                            self.test_done = usize_field(&v, "done");
+                            self.test_total = usize_field(&v, "total");
+                            if !running {
+                                if self.testing {
+                                    self.toast = Some((
+                                        tr("Latency test done", "延迟测试完成，已按延迟排序").into(),
+                                        cx.now,
+                                    ));
+                                    self.send(json!({"cmd": "nodes"}));
+                                }
+                                self.testing = false;
+                            }
+                            return;
+                        }
                         if let Some(nodes) = v.get("nodes").and_then(Value::as_array) {
                             self.nodes = nodes.iter().map(|n| n.to_string()).collect();
+                            self.latencies = v
+                                .get("latencies")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().map(|x| x.as_i64().unwrap_or(-1)).collect())
+                                .unwrap_or_default();
                             self.selected = v.get("selected").and_then(Value::as_u64).unwrap_or(0) as usize;
                         }
                         if let Some(st) = v.get("status") {
@@ -461,9 +570,16 @@ impl App for Settings {
         if self.route == Route::Qr && self.work.is_none() && cx.now - self.last_qr_poll >= 1.5 {
             self.send(json!({"cmd": "qr_status"}));
             self.last_qr_poll = cx.now;
+        } else if self.testing
+            && self.work.is_none()
+            && cx.now - self.last_test_poll >= 1.5
+        {
+            self.send(json!({"cmd": "test_status"}));
+            self.last_test_poll = cx.now;
         } else if self.work.is_none()
             && self.keyboard.is_none()
             && self.route != Route::Qr
+            && !self.testing
             && cx.now - self.last_poll >= 3.0
         {
             self.send(json!({"cmd": "status"}));
