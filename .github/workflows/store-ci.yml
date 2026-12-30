@@ -1,0 +1,78 @@
+name: Gizlet CI and Store Release
+
+# Pull requests build and test. Every push to main publishes a development
+# release <version>-dev.<run number> to the Store's dev channel; pushing the tag
+# v<version> on main publishes the stable release. Do not add paths filters.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: store-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  package:
+    name: Test and package (Gizlet OS)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      # Writes this run's version, such as 0.1.0-dev.12, into the runner's gizlet.toml.
+      - uses: gizlet/.github/.github/actions/version@latest
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends golang-go squashfs-tools zip
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684e
+        with:
+          path: .cache
+          key: gizlet-runtime-1-v0.4.45
+      - run: ./scripts/dev.sh package
+      - run: ./scripts/dev.sh test dist/*.gzl
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gizlet-packages-gizlet-os
+          path: dist/*.gzl
+          if-no-files-found: error
+          overwrite: true
+
+  packages:
+    name: Collect packages
+    needs: [package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: gizlet-packages-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gizlet-packages
+          path: dist/*.gzl
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: packages
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main'))
+    permissions:
+      contents: write
+      id-token: write
+    uses: gizlet/.github/.github/workflows/store-channels.yml@latest

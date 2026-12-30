@@ -1,0 +1,6 @@
+/.cache/
+/dist/
+/target/
+/settings/target/
+*.tmp
+.DS_Store
