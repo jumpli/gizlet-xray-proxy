@@ -4,11 +4,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
 const (
-	mangleChain = "XRAY_TPROXY"
+	mangleChain = "XRAY_TPROXY" // legacy chain from older builds
 	natChain    = "XRAY_REDIRECT"
 	fwMark      = "0x1/0x1"
 	routeTable  = "100"
@@ -25,108 +26,100 @@ func runCmd(name string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-func hasCommand(name string) bool {
-	_, err := exec.LookPath(name)
-	return err == nil
+// findBinary resolves a system tool even when the service's PATH only has
+// /usr/bin and /bin (Debian keeps ip and iptables in /usr/sbin).
+func findBinary(names ...string) string {
+	for _, name := range names {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+		for _, dir := range []string{"/usr/sbin", "/sbin", "/usr/bin", "/bin", "/usr/local/sbin", "/usr/local/bin"} {
+			p := filepath.Join(dir, name)
+			if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Mode()&0111 != 0 {
+				return p
+			}
+		}
+	}
+	return ""
 }
 
-// probeTPROXY safely checks whether the kernel and iptables support TPROXY.
-func probeTPROXY() bool {
-	if !hasCommand("iptables") {
-		return false
-	}
-	if _, err := runCmd("iptables", "-t", "mangle", "-N", mangleChain+"_probe"); err != nil {
-		return false
-	}
-	defer runCmd("iptables", "-t", "mangle", "-X", mangleChain+"_probe")
-	_, err := runCmd("iptables", "-t", "mangle", "-A", mangleChain+"_probe",
-		"-p", "tcp", "-j", "TPROXY", "--on-port", "1081", "--tproxy-mark", fwMark)
-	return err == nil
+func findIP() string {
+	return findBinary("ip")
 }
 
-// clearGlobal removes every rule this service installed. It is safe to call
-// repeatedly and on startup before applying a fresh rule set.
-func clearGlobal() {
-	if hasCommand("iptables") {
-		runCmd("iptables", "-t", "mangle", "-D", "OUTPUT", "-j", mangleChain)
-		runCmd("iptables", "-t", "mangle", "-F", mangleChain)
-		runCmd("iptables", "-t", "mangle", "-X", mangleChain)
-		runCmd("iptables", "-t", "nat", "-D", "OUTPUT", "-j", natChain)
-		runCmd("iptables", "-t", "nat", "-F", natChain)
-		runCmd("iptables", "-t", "nat", "-X", natChain)
-	}
-	if hasCommand("ip") {
-		runCmd("ip", "rule", "del", "fwmark", fwMark, "lookup", routeTable)
-		runCmd("ip", "route", "del", "local", "0.0.0.0/0", "dev", "lo", "table", routeTable)
-	}
+func findIptables() string {
+	return findBinary("iptables", "iptables-nft", "iptables-legacy")
 }
 
-// applyGlobal installs system-wide transparent proxy rules for non-root app
-// UIDs. Root-owned system services (Launcher, Store, Wi-Fi, DNS) stay direct so
-// the handheld always keeps management access even if the node is unreachable.
-// Returns the mode passed to Xray's dokodemo-door ("tproxy" or "redirect").
+// applyGlobal installs transparent proxy rules for non-root app UIDs. Root
+// owned system services (Launcher, Store, Wi-Fi, DNS) stay direct so the
+// handheld always keeps management access even if the node is unreachable.
+//
+// nftables over netlink is used first because Gizlet OS ships without any
+// iptables binary. iptables is only a fallback for older systems.
+// Returns the mode passed to Xray's dokodemo-door ("redirect").
 func applyGlobal(uid, port int) (string, error) {
 	clearGlobal()
-	if !hasCommand("iptables") {
-		return "", fmt.Errorf("iptables not found")
-	}
 	cidrs := append([]string{}, bypassCIDRs...)
 	if gw := defaultGateway(); gw != "" && !strings.Contains(gw, ":") {
 		cidrs = append(cidrs, gw+"/32")
 	}
 
-	if probeTPROXY() {
-		if err := setupTPROXY(uid, port, cidrs); err != nil {
-			clearGlobal()
-			return "", err
-		}
-		return "tproxy", nil
+	nftErr := applyNftables(uid, port, cidrs)
+	if nftErr == nil {
+		return "redirect", nil
 	}
-	if err := setupRedirect(uid, port, cidrs); err != nil {
-		clearGlobal()
-		return "", err
-	}
-	return "redirect", nil
-}
+	// Make sure a failed batch did not leave a partial table behind.
+	_ = clearNftables()
 
-func setupTPROXY(uid, port int, cidrs []string) error {
-	base := []string{"-t", "mangle"}
-	if out, err := runCmd("iptables", append(base, "-N", mangleChain)...); err != nil {
-		return fmt.Errorf("create mangle chain: %s (%w)", out, err)
-	}
-	args := [][]string{
-		{"-t", "mangle", "-A", mangleChain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"},
-		{"-t", "mangle", "-A", mangleChain, "-m", "owner", "--uid-owner", fmt.Sprint(uid), "-j", "RETURN"},
-	}
-	for _, cidr := range cidrs {
-		args = append(args, []string{"-t", "mangle", "-A", mangleChain, "-d", cidr, "-j", "RETURN"})
-	}
-	args = append(args,
-		[]string{"-t", "mangle", "-A", mangleChain, "-p", "tcp", "-j", "TPROXY", "--on-port", fmt.Sprint(port), "--tproxy-mark", fwMark},
-		[]string{"-t", "mangle", "-A", mangleChain, "-p", "udp", "-j", "TPROXY", "--on-port", fmt.Sprint(port), "--tproxy-mark", fwMark},
-		[]string{"-t", "mangle", "-A", "OUTPUT", "-j", mangleChain},
-	)
-	for _, a := range args {
-		if out, err := runCmd("iptables", a...); err != nil {
-			return fmt.Errorf("iptables %v: %s (%w)", a, out, err)
+	if ipt := findIptables(); ipt != "" {
+		if err := applyIptables(ipt, uid, port, cidrs); err == nil {
+			return "redirect", nil
+		} else {
+			clearIptablesAt(ipt)
+			return "", fmt.Errorf("nftables: %s; iptables: %v", summarizeNftError(nftErr), err)
 		}
 	}
-	if hasCommand("ip") {
-		runCmd("ip", "rule", "add", "fwmark", fwMark, "lookup", routeTable)
-		runCmd("ip", "route", "add", "local", "0.0.0.0/0", "dev", "lo", "table", routeTable)
-	}
-	return nil
+	return "", fmt.Errorf("nftables: %s; iptables not found", summarizeNftError(nftErr))
 }
 
-func setupRedirect(uid, port int, cidrs []string) error {
-	if out, err := runCmd("iptables", "-t", "nat", "-N", natChain); err != nil {
+// clearGlobal removes every rule this service installed. It is safe to call
+// repeatedly and on startup before applying a fresh rule set.
+func clearGlobal() {
+	_ = clearNftables()
+	if ipt := findIptables(); ipt != "" {
+		clearIptablesAt(ipt)
+	}
+	if ip := findIP(); ip != "" {
+		// Legacy TPROXY policy routing from older builds.
+		runCmd(ip, "rule", "del", "fwmark", fwMark, "lookup", routeTable)
+		runCmd(ip, "route", "del", "local", "0.0.0.0/0", "dev", "lo", "table", routeTable)
+	}
+}
+
+func clearIptablesAt(ipt string) {
+	runCmd(ipt, "-t", "mangle", "-D", "OUTPUT", "-j", mangleChain)
+	runCmd(ipt, "-t", "mangle", "-F", mangleChain)
+	runCmd(ipt, "-t", "mangle", "-X", mangleChain)
+	runCmd(ipt, "-t", "nat", "-D", "OUTPUT", "-j", natChain)
+	runCmd(ipt, "-t", "nat", "-F", natChain)
+	runCmd(ipt, "-t", "nat", "-X", natChain)
+}
+
+func applyIptables(ipt string, uid, port int, cidrs []string) error {
+	if out, err := runCmd(ipt, "-t", "nat", "-N", natChain); err != nil {
 		return fmt.Errorf("create nat chain: %s (%w)", out, err)
 	}
 	args := [][]string{
 		{"-t", "nat", "-A", natChain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"},
-		{"-t", "nat", "-A", natChain, "-m", "owner", "--uid-owner", fmt.Sprint(uid), "-j", "RETURN"},
+	}
+	if uid != 0 {
+		args = append(args, []string{"-t", "nat", "-A", natChain, "-m", "owner", "--uid-owner", fmt.Sprint(uid), "-j", "RETURN"})
 	}
 	for _, cidr := range cidrs {
+		if strings.Contains(cidr, ":") {
+			continue
+		}
 		args = append(args, []string{"-t", "nat", "-A", natChain, "-d", cidr, "-j", "RETURN"})
 	}
 	args = append(args,
@@ -134,7 +127,7 @@ func setupRedirect(uid, port int, cidrs []string) error {
 		[]string{"-t", "nat", "-A", "OUTPUT", "-j", natChain},
 	)
 	for _, a := range args {
-		if out, err := runCmd("iptables", a...); err != nil {
+		if out, err := runCmd(ipt, a...); err != nil {
 			return fmt.Errorf("iptables %v: %s (%w)", a, out, err)
 		}
 	}
@@ -142,10 +135,11 @@ func setupRedirect(uid, port int, cidrs []string) error {
 }
 
 func defaultGateway() string {
-	if !hasCommand("ip") {
+	ip := findIP()
+	if ip == "" {
 		return ""
 	}
-	out, err := runCmd("ip", "route", "show", "default")
+	out, err := runCmd(ip, "route", "show", "default")
 	if err != nil {
 		return ""
 	}

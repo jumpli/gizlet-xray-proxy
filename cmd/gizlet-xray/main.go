@@ -168,6 +168,7 @@ func restartEngine() error {
 		mode, err := applyGlobal(os.Getuid(), defaultTProxyPort)
 		if err != nil {
 			state.LastError = "transparent proxy: " + err.Error()
+			state.Global = false
 			proxyMode = ""
 			saveState()
 			return err

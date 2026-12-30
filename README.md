@@ -13,14 +13,14 @@ Among open-source V2Ray projects, **XTLS/Xray-core** is the best fit for Gizlet 
 | mihomo | ~45 MiB | ~30–60 MiB | Clash-native, but too heavy for a device that already OOMs at ~144 MiB |
 | v2ray-core | ~40 MiB | ~35–55 MiB | Older protocol stack, no XTLS/REALITY |
 
-The supervisor is a 5 MiB static Go binary with `GOGC=40` and `GOMEMLIMIT=48MiB` on Xray; geoip/geosite databases are intentionally omitted because global mode needs no domain rules.
+The supervisor is a 6 MiB static Go binary with `GOGC=40` and `GOMEMLIMIT=48MiB` on Xray; geoip/geosite databases are intentionally omitted because global mode needs no domain rules.
 
 ## First working scope
 
 - `kind = "service"`, `subcategories = ["network"]`, `capabilities = ["CAP_NET_ADMIN", "CAP_NET_RAW", "CAP_NET_BIND_SERVICE"]`.
 - Starts on boot, supervised by Gizlet OS systemd; settings program opens from the service's page.
 - Subscription import from a URL, supporting **Clash/Mihomo YAML** (`proxies:`) and **v2ray share links** (base64 or plain `vmess://`, `vless://`, `trojan://`, `ss://`). Node names and selections are stored in `GIZLET_STATE_DIR/config.json`; no subscription content or credentials are committed.
-- Global transparent mode: TPROXY + policy routing on Linux kernels with `xt_TPROXY`, automatic fallback to NAT REDIRECT (TCP only) otherwise. Root-owned system services (Launcher, Store, Wi-Fi, DNS) and local/LAN address ranges bypass the proxy so the handheld always keeps management access. On shutdown or disable, all rules are removed.
+- Global transparent mode: installs an nftables NAT `output` chain directly over netlink (pure Go, **no `iptables` or `nft` binary required**), redirecting locally generated TCP connections to Xray's `dokodemo-door` inbound with `followRedirect` + `SO_ORIGINAL_DST`. Gizlet OS ships without an iptables package, so the netlink path is the primary one; an iptables command is only used as a fallback if nftables is unavailable. Root-owned system services (Launcher, Store, Wi-Fi, DNS) and local/LAN address ranges bypass the proxy so the handheld always keeps management access. On shutdown or disable, all rules are removed. UDP is sent directly (QUIC falls back to TCP).
 - Local mixed SOCKS5/HTTP inbound on `127.0.0.1:1080` for per-app use when global mode is off.
 - Not included in this version: rule-based splitting / custom routing, multiple profiles, YAML editing in the GUI, Hysteria2/TUIC nodes (unsupported by Xray-core; skipped with a count).
 
