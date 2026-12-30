@@ -289,6 +289,17 @@ func handleRequest(req Request) any {
 		mu.Unlock()
 		err := restartEngine()
 		return map[string]any{"ok": err == nil, "error": errStr(err), "status": currentStatus()}
+	case "qr_start":
+		resp, err := startLANSession()
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		return resp
+	case "qr_status":
+		return lanStatus()
+	case "qr_stop":
+		stopLANSession()
+		return map[string]any{"ok": true}
 	case "reload":
 		err := restartEngine()
 		return map[string]any{"ok": err == nil, "error": errStr(err), "status": currentStatus()}
@@ -360,6 +371,7 @@ func main() {
 	mu.Lock()
 	stopEngine()
 	mu.Unlock()
+	stopLANSession()
 	clearGlobal()
 	_ = os.Remove(ctrlSocket)
 }

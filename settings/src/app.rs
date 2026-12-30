@@ -7,13 +7,18 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
     Home,
+    Subscribe,
+    Qr,
     Nodes,
 }
 
 #[derive(Clone)]
 enum Msg {
-    OpenSubscription,
+    OpenSubscribe,
+    OpenKeyboard,
     Edit(KeyboardMsg),
+    QrStart,
+    QrStop,
     Refresh,
     OpenNodes,
     SelectNode(usize),
@@ -31,6 +36,9 @@ struct Settings {
     work: Option<Receiver<Result<Value, String>>>,
     toast: Option<(String, f64)>,
     last_poll: f64,
+    last_qr_poll: f64,
+    qr_path: Option<String>,
+    qr_url: String,
 }
 
 fn tr(en: &'static str, zh: &'static str) -> &'static str {
@@ -64,6 +72,9 @@ impl Settings {
             work: None,
             toast: None,
             last_poll: -100.0,
+            last_qr_poll: -100.0,
+            qr_path: None,
+            qr_url: String::new(),
         }
     }
 
@@ -95,6 +106,16 @@ impl Settings {
             "Nodes",
             "Mode",
             "Subscribe first",
+            "Scan QR code (LAN)",
+            "No typing on handheld",
+            "Enter manually",
+            "Current URL",
+            "Scan to import",
+            "Scan with your phone, then paste the subscription link",
+            "Waiting for phone...",
+            "Cancel",
+            "Subscription imported",
+            "QR session expired",
             "XRay 全局代理",
             "订阅链接",
             "刷新订阅",
@@ -109,6 +130,16 @@ impl Settings {
             "节点数",
             "模式",
             "请先导入订阅链接",
+            "局域网扫码输入",
+            "免手打，手机粘贴提交",
+            "手动输入链接",
+            "当前订阅链接",
+            "扫码导入订阅",
+            "手机扫码打开网页，粘贴订阅链接",
+            "等待手机提交...",
+            "取消",
+            "订阅已导入",
+            "二维码已过期",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -141,7 +172,7 @@ impl Settings {
         rows.push(
             list_row(tr("Subscription URL", "订阅链接"))
                 .chevron()
-                .on_press(Msg::OpenSubscription),
+                .on_press(Msg::OpenSubscribe),
         );
         let refresh = list_row(tr("Refresh subscription", "刷新订阅")).on_press(Msg::Refresh);
         rows.push(if busy { refresh.trailing(Trailing::Spinner) } else { refresh });
@@ -165,6 +196,82 @@ impl Settings {
         .gap(6.0)
         .fill();
         page(tr("XRay Global Proxy", "XRay 全局代理")).body(body)
+    }
+
+    fn subscribe_view(&self) -> Page<Msg> {
+        let current = str_field(self.status.as_ref().unwrap_or(&json!({})), "subscription_url");
+        let mut rows = vec![
+            list_row(tr("Scan QR code (LAN)", "局域网扫码输入"))
+                .detail(tr("No typing on handheld", "免手打，手机粘贴提交"))
+                .chevron()
+                .on_press(Msg::QrStart),
+            list_row(tr("Enter manually", "手动输入链接"))
+                .chevron()
+                .on_press(Msg::OpenKeyboard),
+        ];
+        if !current.is_empty() {
+            rows.push(list_row(tr("Current URL", "当前订阅链接")).detail(current));
+        }
+        let body = column([
+            column(rows).gap(5.0).pad(6.0).fill().scroll(),
+            text(tr("B  Back", "B  返回"))
+                .style(Type::Caption)
+                .role(Role::OnSurfaceVariant),
+        ])
+        .gap(6.0)
+        .fill();
+        page(tr("Subscription URL", "订阅链接"))
+            .body(body)
+            .on_back(Msg::Back)
+    }
+
+    fn qr_view(&self) -> Page<Msg> {
+        let mut parts: Vec<Element<Msg>> = Vec::new();
+        if let Some(path) = &self.qr_path {
+            parts.push(
+                image(path.as_str())
+                    .aspect(1.0)
+                    .width(Size::Fixed(260.0))
+                    .height(Size::Fixed(260.0))
+                    .center(),
+            );
+        } else {
+            parts.push(
+                text(tr("Waiting for phone...", "等待手机提交..."))
+                    .center(),
+            );
+        }
+        parts.push(
+            text(tr(
+                "Scan with your phone, then paste the subscription link",
+                "手机扫码打开网页，粘贴订阅链接",
+            ))
+            .style(Type::Body)
+            .center()
+            .wrap(),
+        );
+        if !self.qr_url.is_empty() {
+            parts.push(
+                text(self.qr_url.clone())
+                    .style(Type::Caption)
+                    .role(Role::OnSurfaceVariant)
+                    .center()
+                    .wrap(),
+            );
+        }
+        parts.push(
+            list_row(tr("Cancel", "取消"))
+                .on_press(Msg::QrStop),
+        );
+        parts.push(
+            text(tr("B  Back", "B  返回"))
+                .style(Type::Caption)
+                .role(Role::OnSurfaceVariant),
+        );
+        let body = column(parts).gap(10.0).pad(8.0).fill().scroll();
+        page(tr("Scan to import", "扫码导入订阅"))
+            .body(body)
+            .on_back(Msg::QrStop)
     }
 
     fn nodes_view(&self) -> Page<Msg> {
@@ -211,6 +318,8 @@ impl App for Settings {
     fn view(&self) -> Element<Msg> {
         let mut p = match self.route {
             Route::Home => self.home_view(),
+            Route::Subscribe => self.subscribe_view(),
+            Route::Qr => self.qr_view(),
             Route::Nodes => self.nodes_view(),
         };
         if let Some((msg, since)) = &self.toast {
@@ -224,10 +333,26 @@ impl App for Settings {
 
     fn update(&mut self, msg: Msg, cx: &mut Cx) {
         match msg {
-            Msg::OpenSubscription => {
+            Msg::OpenSubscribe => {
+                self.route = Route::Subscribe;
+            }
+            Msg::OpenKeyboard => {
                 let url = str_field(self.status.as_ref().unwrap_or(&json!({})), "subscription_url");
                 let title = tr("Subscription URL", "订阅链接");
                 self.keyboard = Some(Keyboard::new(title, url).max_len(2048));
+            }
+            Msg::QrStart => {
+                self.route = Route::Qr;
+                self.qr_path = None;
+                self.qr_url.clear();
+                self.last_qr_poll = cx.now;
+                self.send(json!({"cmd": "qr_start"}));
+            }
+            Msg::QrStop => {
+                self.route = Route::Subscribe;
+                self.qr_path = None;
+                self.qr_url.clear();
+                self.send(json!({"cmd": "qr_stop"}));
             }
             Msg::Edit(key) => {
                 if let Some(kb) = &mut self.keyboard {
@@ -255,12 +380,41 @@ impl App for Settings {
                 self.send(json!({"cmd": "set_global", "enabled": enabled}));
             }
             Msg::Back => {
-                self.route = Route::Home;
+                self.route = match self.route {
+                    Route::Qr => {
+                        self.qr_path = None;
+                        self.qr_url.clear();
+                        self.send(json!({"cmd": "qr_stop"}));
+                        Route::Subscribe
+                    }
+                    Route::Nodes | Route::Subscribe => Route::Home,
+                    Route::Home => Route::Home,
+                };
             }
             Msg::Done(result) => {
                 self.last_poll = cx.now;
                 match result {
                     Ok(v) => {
+                        if let Some(qr) = v.get("qr_path").and_then(Value::as_str) {
+                            self.qr_path = Some(qr.to_string());
+                            self.qr_url = str_field(&v, "url");
+                            return;
+                        }
+                        if v.get("active").is_some() {
+                            if bool_field(&v, "received") {
+                                self.qr_path = None;
+                                self.qr_url.clear();
+                                self.route = Route::Home;
+                                self.toast = Some((tr("Subscription imported", "订阅已导入").into(), cx.now));
+                                self.send(json!({"cmd": "status"}));
+                            } else if !bool_field(&v, "active") && self.route == Route::Qr {
+                                self.qr_path = None;
+                                self.qr_url.clear();
+                                self.route = Route::Subscribe;
+                                self.toast = Some((tr("QR session expired", "二维码已过期").into(), cx.now));
+                            }
+                            return;
+                        }
                         if let Some(nodes) = v.get("nodes").and_then(Value::as_array) {
                             self.nodes = nodes.iter().map(|n| n.to_string()).collect();
                             self.selected = v.get("selected").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -304,7 +458,14 @@ impl App for Settings {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        if self.work.is_none() && self.keyboard.is_none() && cx.now - self.last_poll >= 3.0 {
+        if self.route == Route::Qr && self.work.is_none() && cx.now - self.last_qr_poll >= 1.5 {
+            self.send(json!({"cmd": "qr_status"}));
+            self.last_qr_poll = cx.now;
+        } else if self.work.is_none()
+            && self.keyboard.is_none()
+            && self.route != Route::Qr
+            && cx.now - self.last_poll >= 3.0
+        {
             self.send(json!({"cmd": "status"}));
             self.last_poll = cx.now;
         }
