@@ -25,10 +25,18 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+    env:
+      GOTOOLCHAIN: local
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
+      # gVisor's userspace TCP/IP stack (tun2socks v2.5.1) links against Go
+      # runtime internals that changed in Go 1.22; pin Go 1.21 in CI.
+      - uses: actions/setup-go@0accffc9767a0693b6886651cdf5b926deebf07c
+        with:
+          go-version: '1.21.13'
+          check-latest: false
       # Writes this run's version, such as 0.1.0-dev.12, into the runner's gizlet.toml.
       - uses: gizlet/.github/.github/actions/version@latest
       - name: Install build tools
