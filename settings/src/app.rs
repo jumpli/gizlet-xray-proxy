@@ -3,6 +3,7 @@ use rayui::prelude::*;
 use rayui::shell::Page;
 use serde_json::{json, Value};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
@@ -40,6 +41,7 @@ struct Settings {
     last_poll: f64,
     last_qr_poll: f64,
     last_test_poll: f64,
+    last_clock: f64,
     testing: bool,
     test_done: usize,
     test_total: usize,
@@ -81,6 +83,7 @@ impl Settings {
             last_poll: -100.0,
             last_qr_poll: -100.0,
             last_test_poll: -100.0,
+            last_clock: -100.0,
             testing: false,
             test_done: 0,
             test_total: 0,
@@ -175,12 +178,31 @@ impl Settings {
         let error = str_field(&st, "last_error");
         let busy = self.work.is_some();
 
+        let uptime = if running {
+            let started = st.get("started_at").and_then(Value::as_i64).unwrap_or(0);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let secs = (now - started).max(0);
+            format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+        } else {
+            "-".to_string()
+        };
+        let mode_label = match mode.as_str() {
+            "tun" => "TUN",
+            "redirect" => "NAT",
+            "" => "-",
+            other => other,
+        };
+
         let mut rows = vec![
             list_row(tr("Status", "运行状态"))
                 .value(if running { tr("Running", "运行中") } else { tr("Stopped", "已停止") }),
+            list_row(tr("Connected time", "已连接时长")).value(uptime),
             list_row(tr("Global transparent proxy", "全局透明代理"))
                 .value(if global { tr("On", "已开启") } else { tr("Off", "已关闭") }),
-            list_row(tr("Mode", "模式")).value(if mode.is_empty() { "-" } else { &mode }),
+            list_row(tr("Mode", "模式")).value(mode_label),
             list_row(tr("Current node", "当前节点"))
                 .value(if node.is_empty() { "-" } else { &node }),
             list_row(tr("Nodes", "节点数")).value(format!("{}", count)),
@@ -587,6 +609,14 @@ impl App for Settings {
         }
         if self.toast.as_ref().is_some_and(|(_, since)| cx.now - since >= 4.0) {
             self.toast = None;
+            changed = true;
+        }
+        // Re-render once per second so the connected-time counter ticks live.
+        if self.route == Route::Home
+            && self.status.as_ref().is_some_and(|st| bool_field(st, "running"))
+            && cx.now - self.last_clock >= 1.0
+        {
+            self.last_clock = cx.now;
             changed = true;
         }
         changed

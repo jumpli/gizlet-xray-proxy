@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -44,6 +45,8 @@ type Status struct {
 	Selected        int    `json:"selected"`
 	Skipped         int    `json:"skipped"`
 	UpdatedAt       int64  `json:"updated_at"`
+	StartedAt       int64  `json:"started_at"`
+	UptimeSeconds   int64  `json:"uptime_seconds"`
 	SubscriptionURL string `json:"subscription_url"`
 	LastError       string `json:"last_error,omitempty"`
 	MixPort         int    `json:"mixed_port"`
@@ -59,6 +62,8 @@ var (
 	xrayBin    string
 	ctrlSocket string
 	xrayCmd    *exec.Cmd
+	xrayDone   chan struct{}
+	stopIntent atomic.Bool
 	proxyMode  string
 	startedAt  time.Time
 )
@@ -117,12 +122,20 @@ func errStr(err error) string {
 	return err.Error()
 }
 
+func xrayAlive() bool {
+	if xrayCmd == nil || xrayCmd.Process == nil || xrayCmd.ProcessState != nil {
+		return false
+	}
+	return xrayCmd.Process.Signal(syscall.Signal(0)) == nil
+}
+
 func currentStatus() Status {
 	mu.Lock()
 	defer mu.Unlock()
+	alive := xrayAlive()
 	st := Status{
 		Engine:          "Xray-core " + xrayVersion,
-		Running:         xrayCmd != nil && xrayCmd.Process != nil,
+		Running:         alive,
 		Global:          state.Global,
 		Mode:            proxyMode,
 		NodeCount:       len(state.Nodes),
@@ -137,6 +150,8 @@ func currentStatus() Status {
 	}
 	if st.Running {
 		st.PID = xrayCmd.Process.Pid
+		st.StartedAt = startedAt.Unix()
+		st.UptimeSeconds = int64(time.Since(startedAt).Seconds())
 	}
 	if st.NodeCount > 0 {
 		st.Node = state.Nodes[state.Selected].Name
@@ -145,21 +160,22 @@ func currentStatus() Status {
 }
 
 func stopEngine() {
+	stopIntent.Store(true)
 	if xrayCmd != nil && xrayCmd.Process != nil {
 		_ = xrayCmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() {
-			_ = xrayCmd.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			_ = xrayCmd.Process.Kill()
-			<-done
+		done := xrayDone
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				_ = xrayCmd.Process.Kill()
+				<-done
+			}
 		}
 	}
 	xrayCmd = nil
+	xrayDone = nil
+	startedAt = time.Time{}
 }
 
 func restartEngine() error {
@@ -213,11 +229,34 @@ func restartEngine() error {
 		return err
 	}
 	xrayCmd = cmd
+	xrayDone = make(chan struct{})
 	startedAt = time.Now()
+	stopIntent.Store(false)
 	state.LastError = ""
 	saveState()
 	log.Printf("xray started pid=%d node=%q global=%v mode=%q", cmd.Process.Pid, node.Name, state.Global, proxyMode)
+	go watchEngine(cmd, xrayDone)
 	return nil
+}
+
+// watchEngine reaps the child and restarts it if it exits unexpectedly, so
+// the proxy keeps running without the user having to toggle it back on.
+func watchEngine(cmd *exec.Cmd, done chan struct{}) {
+	err := cmd.Wait()
+	close(done)
+	if stopIntent.Load() {
+		return
+	}
+	log.Printf("xray exited unexpectedly (%v); restarting", err)
+	time.Sleep(time.Second)
+	mu.Lock()
+	defer mu.Unlock()
+	if stopIntent.Load() || xrayCmd == cmd {
+		return
+	}
+	if err := restartEngine(); err != nil {
+		log.Printf("auto restart failed: %v", err)
+	}
 }
 
 func refreshSubscription(link string) error {

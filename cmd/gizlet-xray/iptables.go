@@ -55,11 +55,17 @@ func findIptables() string {
 // owned system services (Launcher, Store, Wi-Fi, DNS) stay direct so the
 // handheld always keeps management access even if the node is unreachable.
 //
-// nftables over netlink is used first because Gizlet OS ships without any
-// iptables binary. iptables is only a fallback for older systems.
-// Returns the mode passed to Xray's dokodemo-door ("redirect").
+// TUN + policy routing is tried first: Gizlet OS XF45V's kernel has no
+// netfilter support, so iptables and nftables both fail with "socket protocol
+// not supported". On other kernels nftables netlink and iptables remain as
+// fallbacks. Returns the mode recorded in the status response.
 func applyGlobal(uid, port int) (string, error) {
 	clearGlobal()
+	var tunErr error
+	if tunErr = applyTUN(uid, defaultMixedPort); tunErr == nil {
+		return "tun", nil
+	}
+
 	cidrs := append([]string{}, bypassCIDRs...)
 	if gw := defaultGateway(); gw != "" && !strings.Contains(gw, ":") {
 		cidrs = append(cidrs, gw+"/32")
@@ -77,15 +83,16 @@ func applyGlobal(uid, port int) (string, error) {
 			return "redirect", nil
 		} else {
 			clearIptablesAt(ipt)
-			return "", fmt.Errorf("nftables: %s; iptables: %v", summarizeNftError(nftErr), err)
+			return "", fmt.Errorf("TUN: %v; nftables: %s; iptables: %v", tunErr, summarizeNftError(nftErr), err)
 		}
 	}
-	return "", fmt.Errorf("nftables: %s; iptables not found", summarizeNftError(nftErr))
+	return "", fmt.Errorf("TUN: %v; nftables: %s; iptables not found", tunErr, summarizeNftError(nftErr))
 }
 
 // clearGlobal removes every rule this service installed. It is safe to call
 // repeatedly and on startup before applying a fresh rule set.
 func clearGlobal() {
+	clearTUN()
 	_ = clearNftables()
 	if ipt := findIptables(); ipt != "" {
 		clearIptablesAt(ipt)

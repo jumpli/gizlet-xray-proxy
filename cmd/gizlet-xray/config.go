@@ -22,9 +22,14 @@ func buildXrayConfig(node Node, mode string, mixedPort, tproxyPort int) ([]byte,
 			"protocol": "mixed",
 			"tag":      "mixed-in",
 			"settings": map[string]any{"udp": true},
+			"sniffing": map[string]any{
+				"enabled":      true,
+				"destOverride": []string{"http", "tls", "quic"},
+				"routeOnly":    true,
+			},
 		},
 	}
-	if mode != "" {
+	if mode != "" && mode != "tun" {
 		inbounds = append(inbounds, map[string]any{
 			"listen":   "0.0.0.0",
 			"port":     tproxyPort,

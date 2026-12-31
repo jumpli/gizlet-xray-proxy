@@ -66,6 +66,10 @@ func TestApplyGlobalUsesNftables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("applyGlobal: %v", err)
 	}
+	if mode == "tun" {
+		// TUN is preferred on kernels without netfilter.
+		return
+	}
 	if mode != "redirect" {
 		t.Fatalf("mode = %q, want redirect", mode)
 	}
