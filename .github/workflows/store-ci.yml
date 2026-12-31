@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
       # gVisor's userspace TCP/IP stack (tun2socks v2.5.1) links against Go
       # runtime internals that changed in Go 1.22; pin Go 1.21 in CI.
-      - uses: actions/setup-go@0accffc9767a0693b6886651cdf5b926deebf07c
+      - uses: actions/setup-go@v5
         with:
           go-version: '1.21.13'
           check-latest: false
